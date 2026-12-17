@@ -4,6 +4,7 @@ import io
 import logging
 import os
 import sqlite3
+import shutil
 import tempfile
 import threading
 import time
@@ -20,6 +21,7 @@ TZ = ZoneInfo("Europe/Helsinki")
 GTFS_URL = os.getenv("GTFS_URL", "https://infopalvelut.storage.hsldev.com/gtfs/hsl.zip")
 RT_URL = os.getenv("GTFS_RT_URL", "https://realtime.hsl.fi/realtime/trip-updates/v2/hsl")
 DB = Path(os.getenv("GTFS_DB", "/tmp/koulubussi-tapiola.sqlite3"))
+SEED_DB = Path(__file__).resolve().parent / "seed.sqlite3"
 ORIGIN = os.getenv("ORIGIN_STOP_NAME", "Oravamäki")
 DESTINATION = "Tapiola"
 REFRESH_INTERVAL = 15
@@ -168,6 +170,10 @@ def download_gtfs():
 
 
 def gtfs_worker():
+    if DB.exists() and time.time() - DB.stat().st_mtime < 86400:
+        with state_lock:
+            gtfs_state.update(error=None, loading=False, updated=DB.stat().st_mtime)
+        time.sleep(max(0, 86400 - (time.time() - DB.stat().st_mtime)))
     while True:
         try:
             with state_lock:
@@ -336,7 +342,7 @@ def next_departure():
         gtfs_status = gtfs_state.copy()
         rt = rt_state.copy()
     if not DB.exists():
-        return jsonify(error=gtfs_status["error"] or "Ladataan HSL-aikatauluja…", loading=gtfs_status["loading"]), 503
+        return jsonify(error=gtfs_status["error"] or "Ladataan HSL-aikatauluja…", loading=gtfs_status["loading"]), 202 if gtfs_status["loading"] else 503
     now = datetime.now(TZ)
     feed_age = time.time() - (rt["feed_timestamp"] or rt["fetched"] or 0)
     live_fresh = 0 <= feed_age < MAX_RT_AGE
@@ -358,6 +364,9 @@ def next_departure():
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
+    if not DB.exists() and SEED_DB.exists():
+        DB.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(SEED_DB, DB)
     threading.Thread(target=gtfs_worker, daemon=True).start()
     threading.Thread(target=rt_worker, daemon=True).start()
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))
