@@ -19,9 +19,9 @@ from google.transit import gtfs_realtime_pb2
 TZ = ZoneInfo("Europe/Helsinki")
 GTFS_URL = os.getenv("GTFS_URL", "https://infopalvelut.storage.hsldev.com/gtfs/hsl.zip")
 RT_URL = os.getenv("GTFS_RT_URL", "https://realtime.hsl.fi/realtime/trip-updates/v2/hsl")
-DB = Path(os.getenv("GTFS_DB", "/tmp/koulubussi-hsl.sqlite3"))
+DB = Path(os.getenv("GTFS_DB", "/tmp/koulubussi-tapiola.sqlite3"))
 ORIGIN = os.getenv("ORIGIN_STOP_NAME", "Oravamäki")
-DESTINATION = os.getenv("DESTINATION_STOP_NAME", "Taavinkylä")
+DESTINATION = "Tapiola"
 REFRESH_INTERVAL = 15
 MAX_RT_AGE = 120
 
@@ -56,11 +56,11 @@ def build_database_from_zip(zip_path, db_path, origin=ORIGIN, destination=DESTIN
     with zipfile.ZipFile(zip_path) as zf:
         stops = {}
         for row in read_csv(zf, "stops.txt"):
-            if row.get("stop_name", "").casefold() in (origin.casefold(), destination.casefold()):
+            if row.get("stop_name", "").casefold() == origin.casefold():
                 stops[row["stop_id"]] = {"name": row["stop_name"], "code": row.get("stop_code", "")}
         origins = {k for k, v in stops.items() if v["name"].casefold() == origin.casefold()}
         destinations = {k for k, v in stops.items() if v["name"].casefold() == destination.casefold()}
-        if not origins or not destinations:
+        if not origins:
             raise ValueError(f"Pysäkkiä ei löytynyt HSL:n aineistosta: {origin} tai {destination}.")
 
         all_stop_times = {}
@@ -81,15 +81,10 @@ def build_database_from_zip(zip_path, db_path, origin=ORIGIN, destination=DESTIN
             for first in values:
                 if first["stop_id"] not in origins or first["pickup"] == "1":
                     continue
-                for last in values:
-                    if (last["stop_id"] not in destinations or last["seq"] <= first["seq"]
-                        or last["dropoff"] == "1"):
-                        continue
-                    if as_seconds(first["departure"]) is None or as_seconds(last["arrival"]) is None:
-                        continue
-                    candidate_pairs.append((trip_id, first, last))
+                if as_seconds(first["departure"]) is not None:
+                    candidate_pairs.append((trip_id, first, first))
         if not candidate_pairs:
-            raise ValueError("Oravamäki–Taavinkylä-väliltä ei löydy suoria bussivuoroja.")
+            raise ValueError("Oravamäen pysäkiltä ei löydy bussivuoroja.")
         candidate_ids = {row[0] for row in candidate_pairs}
         # Second streaming pass avoids keeping every HSL trip in memory on a free instance.
         trip_starts = {}
@@ -128,6 +123,8 @@ def build_database_from_zip(zip_path, db_path, origin=ORIGIN, destination=DESTIN
             trip = trips.get(trip_id)
             if not trip:
                 continue
+            if "tapiola" not in trip.get("trip_headsign", "").casefold():
+                continue
             route = routes.get(trip["route_id"], {})
             route_type = route.get("route_type", "")
             if not (route_type == "3" or (route_type.isdigit() and 700 <= int(route_type) < 800)):
@@ -137,7 +134,7 @@ def build_database_from_zip(zip_path, db_path, origin=ORIGIN, destination=DESTIN
                 trip["service_id"], trip.get("direction_id", "0"), trip.get("trip_headsign", ""),
                 trip_starts[trip_id][1], first["stop_id"], last["stop_id"],
                 stops[first["stop_id"]]["code"], stops[last["stop_id"]]["code"],
-                first["seq"], last["seq"], as_seconds(first["departure"]), as_seconds(last["arrival"]),
+                first["seq"], last["seq"], as_seconds(first["departure"]), as_seconds(first["departure"]),
             ))
         for row in calendar:
             conn.execute("INSERT INTO calendar VALUES (?,?,?,?,?,?,?,?,?,?)", tuple(row.get(k, "") for k in (
@@ -147,7 +144,7 @@ def build_database_from_zip(zip_path, db_path, origin=ORIGIN, destination=DESTIN
         conn.commit()
         count = conn.execute("SELECT COUNT(*) FROM journeys").fetchone()[0]
         if count == 0:
-            raise ValueError("Lähtöpysäkin ja koulun välillä ei ole GTFS:n mukaista suoraa bussilinjaa.")
+            raise ValueError("Oravamäeltä ei löydy Tapiolan suuntaan lähteviä busseja.")
         return count
     finally:
         conn.close()
@@ -300,13 +297,13 @@ def find_next(now=None, conn=None, realtime=None, feed_timestamp=None):
                 if match:
                     from_update = match["stops"].get(r["from_stop"]) or match["stops"].get(str(r["from_sequence"]))
                     to_update = match["stops"].get(r["to_stop"]) or match["stops"].get(str(r["to_sequence"]))
-                    if (from_update and from_update["skipped"]) or (to_update and to_update["skipped"]):
+                    if from_update and from_update["skipped"]:
                         continue
                     if from_update:
                         dep, live_dep = event_time(dep, from_update["departure"] or from_update["arrival"])
                     if to_update:
                         arr, live_arr = event_time(arr, to_update["arrival"] or to_update["departure"])
-                if dep < now - timedelta(seconds=20):
+                if dep < now:
                     continue
                 result.append({
                     "line": r["route_short_name"], "headsign": r["headsign"],
