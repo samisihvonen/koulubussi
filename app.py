@@ -262,7 +262,7 @@ def event_time(scheduled, value):
     return scheduled, False
 
 
-def find_next(now=None, conn=None, realtime=None, feed_timestamp=None):
+def find_next(now=None, conn=None, realtime=None, feed_timestamp=None, limit=1):
     now = now or datetime.now(TZ)
     close_conn = conn is None
     if conn is None:
@@ -314,7 +314,7 @@ def find_next(now=None, conn=None, realtime=None, feed_timestamp=None):
                     "source": "HSL GTFS-RT" if live_dep or live_arr else "HSL GTFS (aikataulu)",
                 })
         result.sort(key=lambda t: t["departure"])
-        return result[0] if result else None
+        return result[:limit] if limit > 1 else (result[0] if result else None)
     finally:
         if close_conn:
             conn.close()
@@ -341,12 +341,13 @@ def next_departure():
     feed_age = time.time() - (rt["feed_timestamp"] or rt["fetched"] or 0)
     live_fresh = 0 <= feed_age < MAX_RT_AGE
     try:
-        trip = find_next(now, realtime=rt["updates"] if live_fresh else {})
+        departures = find_next(now, realtime=rt["updates"] if live_fresh else {}, limit=6)
     except sqlite3.Error as exc:
         log.exception("Database query failed")
         return jsonify(error="Aikataulujen lukeminen epäonnistui."), 503
     return jsonify(
-        trip=trip,
+        trip=departures[0] if departures else None,
+        departures=departures,
         route=f"{ORIGIN} → {DESTINATION}",
         realtime_available=live_fresh,
         realtime_feed_updated=datetime.fromtimestamp(rt["feed_timestamp"], TZ).isoformat() if rt["feed_timestamp"] else None,
